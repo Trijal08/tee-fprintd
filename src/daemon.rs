@@ -28,6 +28,10 @@ const MANAGER_PATH: &str = "/net/reactivated/Fprint/Manager";
 const DEVICE_PATH: &str = "/net/reactivated/Fprint/Device/0";
 const DEVICE_IFACE: &str = "net.reactivated.Fprint.Device";
 
+const LOGIND: &str = "org.freedesktop.login1";
+const LOGIND_PATH: &str = "/org/freedesktop/login1";
+const LOGIND_MANAGER: &str = "org.freedesktop.login1.Manager";
+
 const VERIFY: &str = "net.reactivated.fprint.device.verify";
 const ENROLL: &str = "net.reactivated.fprint.device.enroll";
 const SETUSERNAME: &str = "net.reactivated.fprint.device.setusername";
@@ -171,8 +175,11 @@ fn worker(mut open: Opener, cmds: Receiver<Cmd>, events: Sender<Event>) {
 }
 
 enum Action {
-    Verify,
-    Enroll { finger: String },
+    /// The template ids that count as a match, kept to restart after resume.
+    Verify(Vec<u32>),
+    Enroll {
+        finger: String,
+    },
 }
 
 struct Claim {
@@ -185,6 +192,8 @@ struct State {
     claim: Option<Claim>,
     action: Option<Action>,
     busy: bool,
+    /// The current action has sent its final status.
+    finished: bool,
     worker: Sender<Cmd>,
     events: Receiver<Event>,
     cancel: Arc<Cancel>,
@@ -310,22 +319,29 @@ impl State {
 
     fn start(&mut self, cmd: Cmd) {
         self.busy = true;
+        if matches!(cmd, Cmd::Verify(_) | Cmd::Enroll { .. }) {
+            self.finished = false;
+        }
         let _ = self.worker.send(cmd);
     }
 
     fn run(&mut self, cmd: Cmd) -> Result<(), String> {
         self.start(cmd);
-        self.wait_done()
+        self.wait_done(None)
     }
 
-    /// Signals arriving meanwhile are dropped: whoever was listening has
-    /// stopped, or has not started anything that emits them.
-    fn wait_done(&mut self) -> Result<(), String> {
+    /// Without a connection, status signals arriving meanwhile are dropped:
+    /// whoever was listening has stopped, or never started anything.
+    fn wait_done(&mut self, conn: Option<&Connection>) -> Result<(), String> {
         let result = loop {
             match self.events.recv() {
                 Ok(Event::Done(r)) => break r,
+                Ok(event @ (Event::Verify(..) | Event::Enroll(..))) => {
+                    if let Some(conn) = conn {
+                        self.dispatch(event, conn);
+                    }
+                }
                 Ok(Event::Enrolled(id)) => self.enrolled(id),
-                Ok(_) => {}
                 Err(_) => break Err("worker is gone".into()),
             }
         };
@@ -336,7 +352,7 @@ impl State {
     fn stop(&mut self) {
         if self.busy {
             self.cancel.trigger();
-            let _ = self.wait_done();
+            let _ = self.wait_done(None);
         }
         // The operation may have finished on its own before the trigger.
         self.cancel.clear();
@@ -359,27 +375,36 @@ impl State {
         }
     }
 
-    /// Delete from the application, opening it for the purpose if nobody has.
-    fn delete(&mut self, sender: &str, ids: Vec<u32>) -> Result<(), MethodErr> {
+    /// Forget the fingers and delete their templates, opening the device for
+    /// the purpose if nobody holds it.
+    fn delete(&mut self, sender: &str, user: &str, finger: Option<&str>) -> Result<(), MethodErr> {
+        self.idle()?;
+        let claimed_by_other = self.claim.as_ref().is_some_and(|c| c.sender != sender);
+        if claimed_by_other {
+            return Err(fprint_err(
+                "AlreadyInUse",
+                "device is claimed by another client",
+            ));
+        }
+        let ids = self.store.remove(user, finger);
+        if let Some(finger) = finger.filter(|_| ids.is_empty()) {
+            return Err(fprint_err(
+                "NoEnrolledPrints",
+                format!("{finger} is not enrolled"),
+            ));
+        }
         if let Err(e) = self.store.save() {
             return Err(fprint_err("PrintsNotDeleted", e.to_string()));
         }
         if ids.is_empty() {
             return Ok(());
         }
-        let result = match &self.claim {
-            Some(c) if c.sender == sender => self.run(Cmd::Delete(ids)),
-            Some(_) => {
-                return Err(fprint_err(
-                    "AlreadyInUse",
-                    "device is claimed by another client",
-                ))
-            }
-            None => {
-                let r = self.run(Cmd::Open).and_then(|_| self.run(Cmd::Delete(ids)));
-                let _ = self.run(Cmd::Close);
-                r
-            }
+        let result = if self.claim.is_some() {
+            self.run(Cmd::Delete(ids))
+        } else {
+            let r = self.run(Cmd::Open).and_then(|_| self.run(Cmd::Delete(ids)));
+            let _ = self.run(Cmd::Close);
+            r
         };
         result.map_err(|e| fprint_err("PrintsNotDeletedFromDevice", e))
     }
@@ -395,18 +420,81 @@ impl State {
     }
 
     fn dispatch(&mut self, event: Event, conn: &Connection) {
-        let signal = |name: &str, result: String, done: bool| {
-            let msg = Message::signal(&DEVICE_PATH.into(), &DEVICE_IFACE.into(), &name.into())
-                .append2(result, done);
-            let _ = dbus::channel::Sender::send(conn, msg);
-        };
         match event {
-            Event::Verify(r, done) => signal("VerifyStatus", r, done),
-            Event::Enroll(r, done) => signal("EnrollStatus", r, done),
+            Event::Verify(r, done) => {
+                self.finished |= done;
+                emit(conn, "VerifyStatus", r, done)
+            }
+            Event::Enroll(r, done) => {
+                self.finished |= done;
+                emit(conn, "EnrollStatus", r, done)
+            }
             Event::Enrolled(id) => self.enrolled(id),
             Event::Done(_) => self.busy = false,
         }
     }
+
+    /// The sensor may lose power across a suspend, so a claimed device is
+    /// closed before it and brought up again after.
+    fn suspend(&mut self, conn: &Connection) {
+        if self.busy {
+            self.cancel.trigger();
+            // A result that beat the suspend still goes out.
+            let _ = self.wait_done(Some(conn));
+        }
+        self.cancel.clear();
+        if self.claim.is_some() {
+            let _ = self.run(Cmd::Close);
+        }
+    }
+
+    /// A verification picks up where it was; an enrolment cannot, since its
+    /// staged template lived in the application across the suspend.
+    fn resume(&mut self, conn: &Connection) {
+        if self.claim.is_none() {
+            return;
+        }
+        let interrupted = !self.finished;
+        let opened = self.run(Cmd::Open);
+        match (&self.action, opened) {
+            _ if !interrupted => {}
+            (Some(Action::Verify(ids)), Ok(())) => {
+                let ids = ids.clone();
+                self.start(Cmd::Verify(ids));
+            }
+            (Some(Action::Verify(_)), Err(_)) => {
+                emit(conn, "VerifyStatus", "verify-unknown-error".into(), true)
+            }
+            (Some(Action::Enroll { .. }), _) => {
+                emit(conn, "EnrollStatus", "enroll-failed".into(), true)
+            }
+            (None, _) => {}
+        }
+    }
+}
+
+fn emit(conn: &Connection, name: &str, result: String, done: bool) {
+    let msg = Message::signal(&DEVICE_PATH.into(), &DEVICE_IFACE.into(), &name.into())
+        .append2(result, done);
+    let _ = dbus::channel::Sender::send(conn, msg);
+}
+
+/// A logind delay lock, so the device is closed before the system sleeps.
+/// Closing the fd lets the suspend go ahead.
+fn inhibit(bus: &Connection) -> Option<dbus::arg::OwnedFd> {
+    bus.with_proxy(LOGIND, LOGIND_PATH, Duration::from_secs(5))
+        .method_call(
+            LOGIND_MANAGER,
+            "Inhibit",
+            (
+                "sleep",
+                "tee-fprintd",
+                "Close the fingerprint sensor",
+                "delay",
+            ),
+        )
+        .map(|(fd,): (dbus::arg::OwnedFd,)| fd)
+        .ok()
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -501,9 +589,7 @@ fn register_device(cr: &mut Crossroads, state: Shared) {
                 let mut s = s.lock().unwrap();
                 let user = s.resolve_user(&sender, &username)?;
                 s.check(&sender, &[ENROLL])?;
-                s.idle()?;
-                let ids = s.store.remove(&user, None);
-                s.delete(&sender, ids)
+                s.delete(&sender, &user, None)
             },
         );
 
@@ -516,9 +602,7 @@ fn register_device(cr: &mut Crossroads, state: Shared) {
                 let mut s = s.lock().unwrap();
                 let user = s.claimed_user(&sender)?;
                 s.check(&sender, &[ENROLL])?;
-                s.idle()?;
-                let ids = s.store.remove(&user, None);
-                s.delete(&sender, ids)
+                s.delete(&sender, &user, None)
             },
         );
 
@@ -532,15 +616,7 @@ fn register_device(cr: &mut Crossroads, state: Shared) {
                 let user = s.claimed_user(&sender)?;
                 s.check(&sender, &[ENROLL])?;
                 let finger = valid_finger(&finger)?;
-                s.idle()?;
-                let ids = s.store.remove(&user, Some(finger));
-                if ids.is_empty() {
-                    return Err(fprint_err(
-                        "NoEnrolledPrints",
-                        format!("{finger} is not enrolled"),
-                    ));
-                }
-                s.delete(&sender, ids)
+                s.delete(&sender, &user, Some(finger))
             },
         );
 
@@ -569,8 +645,8 @@ fn register_device(cr: &mut Crossroads, state: Shared) {
                     ));
                 }
                 ctx.push_msg(ctx.make_signal("VerifyFingerSelected", (finger,)));
-                s.start(Cmd::Verify(ids));
-                s.action = Some(Action::Verify);
+                s.start(Cmd::Verify(ids.clone()));
+                s.action = Some(Action::Verify(ids));
                 Ok(())
             },
         );
@@ -580,7 +656,7 @@ fn register_device(cr: &mut Crossroads, state: Shared) {
             let mut s = s.lock().unwrap();
             s.claimed_user(&sender)?;
             s.check(&sender, &[VERIFY])?;
-            if !matches!(s.action, Some(Action::Verify)) {
+            if !matches!(s.action, Some(Action::Verify(_))) {
                 return Err(fprint_err(
                     "NoActionInProgress",
                     "no verification in progress",
@@ -690,6 +766,7 @@ fn serve(
         claim: None,
         action: None,
         busy: false,
+        finished: false,
         worker: cmd_tx,
         events: event_rx,
         cancel,
@@ -715,6 +792,21 @@ fn serve(
         },
     )?;
 
+    // Handled from the main loop: suspending blocks on the worker, and
+    // re-arming calls out on the connection being dispatched.
+    let sleep: Arc<Mutex<Option<bool>>> = Arc::default();
+    let seen = sleep.clone();
+    conn.add_match(
+        MatchRule::new_signal(LOGIND_MANAGER, "PrepareForSleep")
+            .with_path(LOGIND_PATH)
+            .with_sender(LOGIND),
+        move |(start,): (bool,), _, _| {
+            *seen.lock().unwrap() = Some(start);
+            true
+        },
+    )?;
+    let mut inhibitor = inhibit(&conn);
+
     conn.start_receive(
         MatchRule::new_method_call(),
         Box::new(move |msg, conn| {
@@ -731,6 +823,17 @@ fn serve(
         let mut s = state.lock().unwrap();
         while let Ok(event) = s.events.try_recv() {
             s.dispatch(event, &conn);
+        }
+        match sleep.lock().unwrap().take() {
+            Some(true) => {
+                s.suspend(&conn);
+                drop(inhibitor.take());
+            }
+            Some(false) => {
+                s.resume(&conn);
+                inhibitor = inhibit(&conn);
+            }
+            None => {}
         }
     }
 }

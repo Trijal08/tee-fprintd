@@ -103,6 +103,7 @@ struct Script {
     deleted: Vec<u32>,
     opens: u32,
     open_fails: bool,
+    closes: u32,
 }
 
 struct Fake {
@@ -121,6 +122,12 @@ impl Fake {
                 return Err(device::Error::Cancelled);
             }
         }
+    }
+}
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        self.script.lock().unwrap().closes += 1;
     }
 }
 
@@ -196,7 +203,94 @@ fn fake_polkit(bus: &Bus, granted: Arc<Mutex<HashSet<String>>>) {
     std::thread::spawn(move || cr.serve(&conn));
 }
 
+/// Hands out one end of a pipe per inhibitor, keeping the other to see when
+/// the daemon lets go of it. Sleep signals are queued for its own thread to
+/// send, since they must come from the connection owning the name.
+struct Logind {
+    inhibitors: Arc<Mutex<Vec<std::fs::File>>>,
+    sleep: Sender<bool>,
+}
+
+impl Logind {
+    fn new(bus: &Bus) -> Logind {
+        let conn = bus.connector()().unwrap();
+        conn.request_name(LOGIND, false, true, true).unwrap();
+        let inhibitors: Arc<Mutex<Vec<std::fs::File>>> = Arc::default();
+        let mut cr = Crossroads::new();
+        let iface = cr.register(LOGIND_MANAGER, |b| {
+            b.method(
+                "Inhibit",
+                ("what", "who", "why", "mode"),
+                ("fd",),
+                |_,
+                 kept: &mut Arc<Mutex<Vec<std::fs::File>>>,
+                 (what, _, _, mode): (String, String, String, String)| {
+                    assert_eq!((what.as_str(), mode.as_str()), ("sleep", "delay"));
+                    let mut fds = [0; 2];
+                    assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+                    use std::os::fd::FromRawFd;
+                    kept.lock()
+                        .unwrap()
+                        .push(unsafe { std::fs::File::from_raw_fd(fds[0]) });
+                    Ok((unsafe { dbus::arg::OwnedFd::new(fds[1]) },))
+                },
+            );
+        });
+        cr.insert(LOGIND_PATH, &[iface], inhibitors.clone());
+        let (sleep, sleeps) = mpsc::channel::<bool>();
+        conn.start_receive(
+            MatchRule::new_method_call(),
+            Box::new(move |msg, conn| {
+                let _ = cr.handle_message(msg, conn);
+                true
+            }),
+        );
+        std::thread::spawn(move || loop {
+            if conn.process(Duration::from_millis(10)).is_err() {
+                return;
+            }
+            while let Ok(start) = sleeps.try_recv() {
+                let msg = Message::signal(
+                    &LOGIND_PATH.into(),
+                    &LOGIND_MANAGER.into(),
+                    &"PrepareForSleep".into(),
+                )
+                .append1(start);
+                let _ = dbus::channel::Sender::send(&conn, msg);
+            }
+        });
+        Logind { inhibitors, sleep }
+    }
+
+    fn held(&self) -> Vec<bool> {
+        use std::os::fd::AsRawFd;
+        self.inhibitors
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                let mut fds = [libc::pollfd {
+                    fd: f.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                }];
+                // The writer's close shows as a hangup.
+                unsafe { libc::poll(fds.as_mut_ptr(), 1, 0) == 0 }
+            })
+            .collect()
+    }
+}
+
+fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + TIMEOUT;
+    while !cond() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 struct Harness {
+    logind: Logind,
     bus: Bus,
     script: Arc<Mutex<Script>>,
     granted: Arc<Mutex<HashSet<String>>>,
@@ -216,6 +310,7 @@ impl Harness {
             [VERIFY, ENROLL, SETUSERNAME].map(String::from),
         )));
         fake_polkit(&bus, granted.clone());
+        let logind = Logind::new(&bus);
 
         let me = user_name(unsafe { libc::getuid() }).unwrap();
         let state_dir = scratch_dir();
@@ -244,6 +339,7 @@ impl Harness {
         });
 
         let h = Harness {
+            logind,
             bus,
             script,
             granted,
@@ -751,6 +847,8 @@ fn delete_by_username_refuses_while_someone_else_holds_the_device() {
     a.ok("Claim", "");
     let e = b.call::<_, ()>("DeleteEnrolledFingers", ("",)).unwrap_err();
     assert_eq!(e.name(), Some("net.reactivated.Fprint.Error.AlreadyInUse"));
+    assert_eq!(h.prints(), format!("{} left-thumb 5\n", h.me));
+    assert!(h.script.lock().unwrap().deleted.is_empty());
 }
 
 #[test]
@@ -825,4 +923,96 @@ fn unknown_users_are_refused() {
     let h = Harness::new();
     let c = h.client();
     assert_eq!(c.err("Claim", Some("no-such-user-tee-fprintd")), "Internal");
+}
+
+#[test]
+fn suspend_closes_the_device_and_resume_restarts_verification() {
+    let h = Harness::with(true, "$me left-thumb 5\n");
+    let c = h.client();
+    wait_until("the first inhibitor", || h.logind.held() == [true]);
+    c.ok("Claim", "");
+    c.ok("VerifyStart", "any");
+
+    h.logind.sleep.send(true).unwrap();
+    wait_until("the inhibitor to be released", || {
+        h.logind.held() == [false]
+    });
+    assert_eq!(
+        h.script.lock().unwrap().closes,
+        1,
+        "released before the device closed"
+    );
+
+    h.logind.sleep.send(false).unwrap();
+    wait_until("a new inhibitor", || h.logind.held() == [false, true]);
+    assert_eq!(h.script.lock().unwrap().opens, 2);
+    h.touch(Touch::Match(Some(5)));
+    c.expect("VerifyStatus", &[("verify-match", true)]);
+}
+
+#[test]
+fn a_finished_verification_is_not_restarted_by_resume() {
+    let h = Harness::with(true, "$me left-thumb 5\n");
+    let c = h.client();
+    c.ok("Claim", "");
+    c.ok("VerifyStart", "any");
+    h.touch(Touch::Match(Some(5)));
+    c.expect("VerifyStatus", &[("verify-match", true)]);
+    h.logind.sleep.send(true).unwrap();
+    h.logind.sleep.send(false).unwrap();
+    wait_until("resume", || h.script.lock().unwrap().opens == 2);
+
+    h.touch(Touch::Match(Some(5)));
+    std::thread::sleep(Duration::from_millis(300));
+    c.expect("VerifyStatus", &[("verify-match", true)]);
+    assert_eq!(
+        h.script.lock().unwrap().touches.len(),
+        1,
+        "verification restarted after it finished"
+    );
+}
+
+#[test]
+fn suspend_during_enrolment_fails_it() {
+    let h = Harness::new();
+    let c = h.client();
+    c.ok("Claim", "");
+    c.ok("EnrollStart", "left-thumb");
+    h.touch(Touch::Stage(4));
+    c.expect("EnrollStatus", &[("enroll-stage-passed", false); 4]);
+    h.logind.sleep.send(true).unwrap();
+    h.logind.sleep.send(false).unwrap();
+    let mut want = vec![("enroll-stage-passed", false); 4];
+    want.push(("enroll-failed", true));
+    c.expect("EnrollStatus", &want);
+    c.ok("EnrollStop", "");
+    assert!(c.fingers("").is_err());
+}
+
+#[test]
+fn suspend_leaves_an_unclaimed_device_alone() {
+    let h = Harness::new();
+    wait_until("the first inhibitor", || h.logind.held() == [true]);
+    h.logind.sleep.send(true).unwrap();
+    wait_until("the inhibitor to be released", || {
+        h.logind.held() == [false]
+    });
+    h.logind.sleep.send(false).unwrap();
+    wait_until("a new inhibitor", || h.logind.held().len() == 2);
+    let s = h.script.lock().unwrap();
+    assert_eq!((s.opens, s.closes), (0, 0));
+}
+
+#[test]
+fn delete_refuses_while_an_action_runs() {
+    let h = Harness::with(true, "$me left-thumb 5\n");
+    let c = h.client();
+    c.ok("Claim", "");
+    c.ok("VerifyStart", "any");
+    assert_eq!(
+        c.err("DeleteEnrolledFinger", Some("left-thumb")),
+        "AlreadyInUse"
+    );
+    assert_eq!(c.err("DeleteEnrolledFingers2", None), "AlreadyInUse");
+    assert_eq!(c.fingers("").unwrap(), vec!["left-thumb"]);
 }
