@@ -1,0 +1,28 @@
+[Unit]
+Description=Fingerprint daemon for sensors behind a TEE
+
+[Service]
+Type=dbus
+BusName=net.reactivated.Fprint
+ExecStart=@bindir@/tee-fprintd
+
+StateDirectory=tee-fprintd
+StateDirectoryMode=0700
+
+# No DeviceAllow: which /dev/teeN is QSEECOM is only known at runtime.
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+RestrictAddressFamilies=AF_UNIX
+RestrictRealtime=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+NoNewPrivileges=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service

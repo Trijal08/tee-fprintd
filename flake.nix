@@ -18,6 +18,7 @@
               ./Cargo.toml
               ./Cargo.lock
               ./src
+              ./data
             ];
           };
           cargoLock.lockFile = ./Cargo.lock;
@@ -25,6 +26,16 @@
           buildInputs = [ final.dbus ];
           # dbus-daemon for the tests' private bus.
           nativeCheckInputs = [ final.dbus ];
+          postInstall = ''
+            install_data() {
+              install -Dm644 "data/$1" "$out/$2/$1"
+              substituteInPlace "$out/$2/$1" --replace-quiet @bindir@ "$out/bin"
+            }
+            install_data net.reactivated.Fprint.conf share/dbus-1/system.d
+            install_data net.reactivated.Fprint.service share/dbus-1/system-services
+            install_data net.reactivated.fprint.device.policy share/polkit-1/actions
+            install_data tee-fprintd.service lib/systemd/system
+          '';
           meta = {
             description = "fprintd-compatible daemon for match-on-chip sensors behind a TEE";
             license = final.lib.licenses.lgpl21Plus;
@@ -43,6 +54,8 @@
     {
       overlays.default = overlay;
 
+      nixosModules.default = import ./nix/module.nix { inherit self; };
+
       packages = forAllSystems (system: rec {
         tee-fprintd = (pkgsFor system).tee-fprintd;
         default = tee-fprintd;
@@ -50,6 +63,10 @@
 
       checks = forAllSystems (system: {
         build = self.packages.${system}.default;
+        vm = import ./nix/vm-test.nix {
+          inherit self;
+          pkgs = pkgsFor system;
+        };
       });
 
       devShells = forAllSystems (
