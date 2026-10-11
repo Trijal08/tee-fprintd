@@ -1,0 +1,13 @@
+[package]
+name = "tee-fprintd"
+version = "0.1.0"
+edition = "2021"
+license = "LGPL-2.1-or-later"
+description = "fprintd-compatible daemon for match-on-chip sensors behind a TEE"
+
+[dependencies]
+libc = "0.2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
