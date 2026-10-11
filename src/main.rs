@@ -16,9 +16,11 @@ macro_rules! debug {
     };
 }
 
+mod daemon;
 mod device;
 mod proto;
 mod sensor;
+mod store;
 mod tee;
 
 use device::{Device, Progress};
@@ -34,7 +36,9 @@ fn print_progress(p: Progress) {
 fn run(args: &[String]) -> device::Result<()> {
     let sysfs =
         Device::probe().ok_or_else(|| device::Error::Failed("no FocalTech sensor found".into()))?;
-    let mut device = Device::open(&sysfs)?;
+    let cancel =
+        std::sync::Arc::new(sensor::Cancel::new().map_err(|e| device::Error::Io("eventfd", e))?);
+    let mut device = Device::open(&sysfs, cancel)?;
 
     match args.first().map(String::as_str) {
         Some("list") => println!("{:?}", device.list()?),
@@ -53,7 +57,7 @@ fn run(args: &[String]) -> device::Result<()> {
         Some("open") => println!("brought up"),
         _ => {
             return Err(device::Error::Failed(
-                "usage: tee-fprintd open|list|enroll|identify|delete <id>".into(),
+                "usage: tee-fprintd [open|list|enroll|identify|delete <id>]".into(),
             ))
         }
     }
@@ -62,6 +66,13 @@ fn run(args: &[String]) -> device::Result<()> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        if let Err(e) = daemon::run() {
+            eprintln!("tee-fprintd: {e}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

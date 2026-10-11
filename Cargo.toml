@@ -6,6 +6,8 @@ license = "LGPL-2.1-or-later"
 description = "fprintd-compatible daemon for match-on-chip sensors behind a TEE"
 
 [dependencies]
+dbus = "0.9"
+dbus-crossroads = "0.5"
 libc = "0.2"
 
 [profile.release]

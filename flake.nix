@@ -21,6 +21,10 @@
             ];
           };
           cargoLock.lockFile = ./Cargo.lock;
+          nativeBuildInputs = [ final.pkg-config ];
+          buildInputs = [ final.dbus ];
+          # dbus-daemon for the tests' private bus.
+          nativeCheckInputs = [ final.dbus ];
           meta = {
             description = "fprintd-compatible daemon for match-on-chip sensors behind a TEE";
             license = final.lib.licenses.lgpl21Plus;

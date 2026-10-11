@@ -7,13 +7,15 @@
 //! by a supplicant this code does not talk to.
 
 use crate::proto::{self, EventResult};
-use crate::sensor::Sensor;
+use crate::sensor::{Cancel, Sensor, Wait};
 use crate::tee::Tee;
 use std::fmt;
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 
 const MISC_NAME: &str = "focaltech_fp";
+pub const NAME: &str = "FocalTech match-on-chip sensor (QSEE)";
 
 /// One group until something wants more than one user's fingers.
 const GROUP_DEFAULT: u32 = 0;
@@ -73,6 +75,7 @@ pub enum Error {
     NoAnswer(u32, io::Error),
     Ta(u32, i32),
     Retry(Retry),
+    Cancelled,
     Failed(String),
 }
 
@@ -89,6 +92,7 @@ impl fmt::Display for Error {
                 "command {cmd:#06x}: the trusted application answered {r}"
             ),
             Error::Retry(r) => write!(f, "retry: {r:?}"),
+            Error::Cancelled => f.write_str("cancelled"),
             Error::Failed(s) => f.write_str(s),
         }
     }
@@ -114,6 +118,7 @@ pub struct Device {
     sensor: Sensor,
     tee: Tee,
     holds_bus: bool,
+    cancel: Arc<Cancel>,
 }
 
 fn read_ta_name(sysfs: &Path) -> io::Result<String> {
@@ -136,7 +141,7 @@ impl Device {
         sysfs.exists().then_some(sysfs)
     }
 
-    pub fn open(sysfs: &Path) -> Result<Device> {
+    pub fn open(sysfs: &Path, cancel: Arc<Cancel>) -> Result<Device> {
         let ta_name = read_ta_name(sysfs).map_err(|e| Error::Io("read firmware_name", e))?;
         let sensor = Sensor::open(&Path::new("/dev").join(MISC_NAME))
             .map_err(|e| Error::Io("open sensor", e))?;
@@ -152,6 +157,7 @@ impl Device {
             sensor,
             tee,
             holds_bus: false,
+            cancel,
         };
         device.bring_up()?;
         Ok(device)
@@ -251,12 +257,14 @@ impl Device {
         self.sensor
             .arm()
             .map_err(|e| Error::Io("arm interrupt", e))?;
-        if !self
+        match self
             .sensor
-            .wait(TOUCH_TIMEOUT_MS)
+            .wait(TOUCH_TIMEOUT_MS, &self.cancel)
             .map_err(|e| Error::Io("wait for finger", e))?
         {
-            return Err(Error::Retry(Retry::NoFinger));
+            Wait::Finger => {}
+            Wait::Timeout => return Err(Error::Retry(Retry::NoFinger)),
+            Wait::Cancelled => return Err(Error::Cancelled),
         }
 
         // Capture before reporting, as the vendor does: a report without an
@@ -301,6 +309,12 @@ impl Device {
         }
     }
 
+    /// Leave the application unarmed after a cancelled touch.
+    fn disarm(&mut self) -> Error {
+        let _ = self.command(proto::CMD_CANCEL);
+        Error::Cancelled
+    }
+
     /// Returns the id the application allocated for the new finger.
     pub fn enroll(&mut self, progress: &mut dyn FnMut(Progress)) -> Result<u32> {
         let before = self.list()?;
@@ -330,6 +344,7 @@ impl Device {
 
             progress(Progress::FingerNeeded);
             let touch = match self.touch_cycle() {
+                Err(Error::Cancelled) => return Err(self.disarm()),
                 Err(Error::Retry(r)) => {
                     progress(Progress::Retry(r));
                     continue;
@@ -374,7 +389,10 @@ impl Device {
         // AUTHENTICATE only arms; the match happens on the event.
         self.command(proto::CMD_AUTHENTICATE)?;
         progress(Progress::FingerNeeded);
-        let Touch { result, answer } = self.touch_cycle()?;
+        let Touch { result, answer } = match self.touch_cycle() {
+            Err(Error::Cancelled) => return Err(self.disarm()),
+            other => other?,
+        };
 
         let matching = answer.armed == proto::ARMED_IDENTIFY;
         if result != 0 {
