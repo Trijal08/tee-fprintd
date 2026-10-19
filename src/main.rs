@@ -18,6 +18,8 @@ macro_rules! debug {
 
 mod daemon;
 mod device;
+mod fpc;
+mod kinibi;
 mod proto;
 mod sensor;
 mod store;
@@ -33,12 +35,53 @@ fn print_progress(p: Progress) {
     }
 }
 
+/// Either backend, behind the operations the CLI and the daemon use.
+enum Any {
+    Focaltech(Device),
+    Fpc(fpc::Fpc),
+}
+
+impl Any {
+    fn list(&mut self) -> device::Result<Vec<u32>> {
+        match self {
+            Any::Focaltech(d) => d.list(),
+            Any::Fpc(d) => d.list(),
+        }
+    }
+    fn enroll(&mut self, p: &mut dyn FnMut(Progress)) -> device::Result<u32> {
+        match self {
+            Any::Focaltech(d) => d.enroll(p),
+            Any::Fpc(d) => d.enroll(p),
+        }
+    }
+    fn identify(&mut self, p: &mut dyn FnMut(Progress)) -> device::Result<Option<u32>> {
+        match self {
+            Any::Focaltech(d) => d.identify(p),
+            Any::Fpc(d) => d.identify(p),
+        }
+    }
+    fn delete(&mut self, finger: u32) -> device::Result<()> {
+        match self {
+            Any::Focaltech(d) => d.delete(finger),
+            Any::Fpc(d) => d.delete(finger),
+        }
+    }
+}
+
 fn run(args: &[String]) -> device::Result<()> {
-    let sysfs =
-        Device::probe().ok_or_else(|| device::Error::Failed("no FocalTech sensor found".into()))?;
     let cancel =
         std::sync::Arc::new(sensor::Cancel::new().map_err(|e| device::Error::Io("eventfd", e))?);
-    let mut device = Device::open(&sysfs, cancel)?;
+    let state_dir = std::env::var_os("STATE_DIRECTORY").map_or(
+        std::path::PathBuf::from("/var/lib/tee-fprintd"),
+        std::path::PathBuf::from,
+    );
+    let mut device = if let Some(ta) = fpc::Fpc::probe() {
+        Any::Fpc(fpc::Fpc::open(&ta, &state_dir, cancel)?)
+    } else if let Some(sysfs) = Device::probe() {
+        Any::Focaltech(Device::open(&sysfs, cancel)?)
+    } else {
+        return Err(device::Error::Failed("no supported sensor found".into()));
+    };
 
     match args.first().map(String::as_str) {
         Some("list") => println!("{:?}", device.list()?),

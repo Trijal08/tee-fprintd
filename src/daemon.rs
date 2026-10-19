@@ -93,6 +93,18 @@ impl Backend for Device {
     }
 }
 
+impl Backend for crate::fpc::Fpc {
+    fn delete(&mut self, id: u32) -> device::Result<()> {
+        crate::fpc::Fpc::delete(self, id)
+    }
+    fn enroll(&mut self, progress: &mut dyn FnMut(Progress)) -> device::Result<u32> {
+        crate::fpc::Fpc::enroll(self, progress)
+    }
+    fn identify(&mut self) -> device::Result<Option<u32>> {
+        crate::fpc::Fpc::identify(self, &mut |_| {})
+    }
+}
+
 pub type Opener = Box<dyn FnMut() -> device::Result<Box<dyn Backend>> + Send>;
 
 fn worker(mut open: Opener, cmds: Receiver<Cmd>, events: Sender<Event>) {
@@ -519,7 +531,7 @@ fn register_device(cr: &mut Crossroads, state: Shared) {
         b.signal::<(String, bool), _>("EnrollStatus", ("result", "done"));
 
         b.property("name")
-            .get(|_, _: &mut Shared| Ok(device::NAME.to_owned()));
+            .get(|_, _: &mut Shared| Ok(device::name().to_owned()));
         b.property("num-enroll-stages").get(|_, s: &mut Shared| {
             let claimed = s.lock().unwrap().claim.is_some();
             Ok(if claimed {
@@ -736,14 +748,26 @@ fn register_manager(cr: &mut Crossroads, present: bool) {
 
 pub fn run() -> Result<(), Box<dyn Error>> {
     let cancel = Arc::new(Cancel::new()?);
-    let open = Device::probe().map(|sysfs| {
-        let cancel = cancel.clone();
-        Box::new(move || {
-            Device::open(&sysfs, cancel.clone()).map(|d| Box::new(d) as Box<dyn Backend>)
-        }) as Opener
-    });
     let state_dir =
         std::env::var_os("STATE_DIRECTORY").map_or("/var/lib/tee-fprintd".into(), PathBuf::from);
+
+    let open = match (crate::fpc::Fpc::probe(), Device::probe()) {
+        (Some(ta), _) => {
+            let cancel = cancel.clone();
+            let dir = state_dir.clone();
+            Some(Box::new(move || {
+                crate::fpc::Fpc::open(&ta, &dir, cancel.clone())
+                    .map(|d| Box::new(d) as Box<dyn Backend>)
+            }) as Opener)
+        }
+        (None, Some(sysfs)) => {
+            let cancel = cancel.clone();
+            Some(Box::new(move || {
+                Device::open(&sysfs, cancel.clone()).map(|d| Box::new(d) as Box<dyn Backend>)
+            }) as Opener)
+        }
+        (None, None) => None,
+    };
     serve(Connection::new_system, open, cancel, &state_dir)
 }
 

@@ -17,6 +17,15 @@ use std::sync::Arc;
 const MISC_NAME: &str = "focaltech_fp";
 pub const NAME: &str = "FocalTech match-on-chip sensor (QSEE)";
 
+/// What the active backend calls itself, for the D-Bus `name` property.
+pub fn name() -> &'static str {
+    if crate::fpc::Fpc::probe().is_some() {
+        crate::fpc::NAME
+    } else {
+        NAME
+    }
+}
+
 /// One group until something wants more than one user's fingers.
 const GROUP_DEFAULT: u32 = 0;
 

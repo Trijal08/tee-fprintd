@@ -116,7 +116,7 @@ impl Cancel {
         unsafe { libc::write(self.0.as_raw_fd(), one.as_ptr().cast(), 8) };
     }
 
-    #[cfg(test)]
+    /// Whether a cancel is pending; a zero timeout makes it a peek.
     pub fn wait(&self, timeout_ms: i32) -> bool {
         matches!(poll(&mut [pollfd(self.0.as_raw_fd())], timeout_ms), Ok(n) if n > 0)
     }
