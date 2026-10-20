@@ -132,6 +132,7 @@ impl Fpc {
         let mut fpc = tee
             .open_trustlet(&binary, TCI_LEN)
             .map_err(|e| Error::Io("open the FPC trustlet (is mcDriverDaemon up?)", e))?;
+        debug!("session open, trustlet {} bytes", binary.len());
 
         // The first message is the application's own open, before any buffer
         // is mapped; sva is a placeholder it does not read.
@@ -143,9 +144,11 @@ impl Fpc {
         let buf = tee
             .map(&fpc, BUF_LEN)
             .map_err(|e| Error::Io("map the command buffer", e))?;
+        debug!("command buffer sva {:#x}", buf.sva());
         let db = tee
             .map(&fpc, DB_BUF_LEN)
             .map_err(|e| Error::Io("map the database buffer", e))?;
+        debug!("database buffer sva {:#x}", db.sva());
 
         let mut device = Fpc {
             tee,

@@ -189,8 +189,18 @@ impl Tee {
 
     /// Kick the application and wait for it to answer.
     pub fn transact(&self, session: &Session, timeout_ms: i32) -> io::Result<()> {
-        let mut sid = session.sid;
-        ioctl(&self.fd, ioc(0, 3, 0), &mut sid)?;
+        // NOTIFY is an _IO: the session id is the argument itself, not a
+        // pointer to it. Passing a pointer gets ENXIO from the lookup.
+        if unsafe {
+            libc::ioctl(
+                self.fd.as_raw_fd(),
+                ioc(0, 3, 0),
+                session.sid as libc::c_ulong,
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
         let mut wait = Wait {
             sid: session.sid,
             timeout: timeout_ms,
