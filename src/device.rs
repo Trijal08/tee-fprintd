@@ -20,7 +20,9 @@ pub const NAME: &str = "FocalTech match-on-chip sensor (QSEE)";
 
 /// What the active backend calls itself, for the D-Bus `name` property.
 pub fn name() -> &'static str {
-    if crate::fpc::Fpc::probe().is_some() {
+    if crate::komodo::Komodo::probe().is_some() {
+        crate::komodo::NAME
+    } else if crate::fpc::Fpc::probe().is_some() {
         crate::fpc::NAME
     } else {
         NAME

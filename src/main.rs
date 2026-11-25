@@ -20,6 +20,7 @@ mod daemon;
 mod device;
 mod fpc;
 mod kinibi;
+mod komodo;
 mod proto;
 mod sensor;
 mod store;
@@ -35,10 +36,11 @@ fn print_progress(p: Progress) {
     }
 }
 
-/// Either backend, behind the operations the CLI and the daemon use.
+/// Any backend, behind the operations the CLI and the daemon use.
 enum Any {
     Focaltech(Device),
     Fpc(fpc::Fpc),
+    Komodo(komodo::Komodo),
 }
 
 impl Any {
@@ -46,24 +48,28 @@ impl Any {
         match self {
             Any::Focaltech(d) => d.list(),
             Any::Fpc(d) => d.list(),
+            Any::Komodo(d) => d.list(),
         }
     }
     fn enroll(&mut self, p: &mut dyn FnMut(Progress)) -> device::Result<u32> {
         match self {
             Any::Focaltech(d) => d.enroll(p),
             Any::Fpc(d) => d.enroll(p),
+            Any::Komodo(d) => d.enroll(p),
         }
     }
     fn identify(&mut self, p: &mut dyn FnMut(Progress)) -> device::Result<Option<u32>> {
         match self {
             Any::Focaltech(d) => d.identify(p),
             Any::Fpc(d) => d.identify(p),
+            Any::Komodo(d) => d.identify(p),
         }
     }
     fn delete(&mut self, finger: u32) -> device::Result<()> {
         match self {
             Any::Focaltech(d) => d.delete(finger),
             Any::Fpc(d) => d.delete(finger),
+            Any::Komodo(d) => d.delete(finger),
         }
     }
 }
@@ -75,7 +81,9 @@ fn run(args: &[String]) -> device::Result<()> {
         std::path::PathBuf::from("/var/lib/tee-fprintd"),
         std::path::PathBuf::from,
     );
-    let mut device = if let Some(ta) = fpc::Fpc::probe() {
+    let mut device = if let Some(sock) = komodo::Komodo::probe() {
+        Any::Komodo(komodo::Komodo::open(&sock, cancel)?)
+    } else if let Some(ta) = fpc::Fpc::probe() {
         Any::Fpc(fpc::Fpc::open(&ta, &state_dir, cancel)?)
     } else if let Some(sysfs) = Device::probe() {
         Any::Focaltech(Device::open(&sysfs, cancel)?)
