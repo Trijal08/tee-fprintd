@@ -65,7 +65,7 @@ struct Map {
 }
 
 fn ioctl<T>(fd: &impl AsRawFd, request: libc::c_ulong, arg: &mut T) -> io::Result<()> {
-    if unsafe { libc::ioctl(fd.as_raw_fd(), request, arg as *mut T) } < 0 {
+    if unsafe { libc::ioctl(fd.as_raw_fd(), request as libc::Ioctl, arg as *mut T) } < 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
@@ -194,7 +194,7 @@ impl Tee {
         if unsafe {
             libc::ioctl(
                 self.fd.as_raw_fd(),
-                ioc(0, 3, 0),
+                ioc(0, 3, 0) as libc::Ioctl,
                 session.sid as libc::c_ulong,
             )
         } < 0

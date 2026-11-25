@@ -27,7 +27,7 @@ impl Sensor {
     }
 
     fn ioctl(&self, request: libc::c_ulong) -> io::Result<()> {
-        if unsafe { libc::ioctl(self.file.as_raw_fd(), request) } < 0 {
+        if unsafe { libc::ioctl(self.file.as_raw_fd(), request as libc::Ioctl) } < 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())

@@ -86,7 +86,7 @@ struct InvokeArg {
 }
 
 fn ioctl<T>(fd: &impl AsRawFd, request: libc::c_ulong, arg: &mut T) -> io::Result<libc::c_int> {
-    let rc = unsafe { libc::ioctl(fd.as_raw_fd(), request, arg as *mut T) };
+    let rc = unsafe { libc::ioctl(fd.as_raw_fd(), request as libc::Ioctl, arg as *mut T) };
     if rc < 0 {
         Err(io::Error::last_os_error())
     } else {
