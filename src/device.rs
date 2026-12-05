@@ -13,6 +13,7 @@ use std::fmt;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const MISC_NAME: &str = "focaltech_fp";
 pub const NAME: &str = "FocalTech match-on-chip sensor (QSEE)";
@@ -41,6 +42,12 @@ pub const ENROLL_STAGES: u32 = 12;
 const ENROLL_TOUCHES_PER_STAGE: u32 = 4;
 
 const TOUCH_TIMEOUT_MS: i32 = 20000;
+
+/// The vendor HAL's common.max_authentication_rescan_times and _timing: a
+/// touch that matches nothing is imaged again while the finger is still down,
+/// since the first frame is often taken with the finger still landing.
+const IDENTIFY_RESCANS: u32 = 5;
+const IDENTIFY_RESCAN_WINDOW: Duration = Duration::from_millis(1000);
 const SPI_SPEED: u32 = 2_000_000;
 
 const CONFIG_PATH: &str = "/etc/focaltech/ff_config.json";
@@ -275,7 +282,11 @@ impl Device {
             Wait::Timeout => return Err(Error::Retry(Retry::NoFinger)),
             Wait::Cancelled => return Err(Error::Cancelled),
         }
+        self.scan()
+    }
 
+    /// Capture whatever is on the sensor now and report it.
+    fn scan(&mut self) -> Result<Touch> {
         // Capture before reporting, as the vendor does: a report without an
         // image sends enrolment in with nothing to work from.
         let mut capture = [0; 0x24];
@@ -398,10 +409,28 @@ impl Device {
         // AUTHENTICATE only arms; the match happens on the event.
         self.command(proto::CMD_AUTHENTICATE)?;
         progress(Progress::FingerNeeded);
-        let Touch { result, answer } = match self.touch_cycle() {
+        let mut touch = match self.touch_cycle() {
             Err(Error::Cancelled) => return Err(self.disarm()),
             other => other?,
         };
+
+        let deadline = Instant::now() + IDENTIFY_RESCAN_WINDOW;
+        for _ in 0..IDENTIFY_RESCANS {
+            if touch.result == 0 || Instant::now() >= deadline {
+                break;
+            }
+            self.log_ta_output("no match");
+            // Armed again as a fresh identify would, since nothing says the
+            // application stays armed after an event it did not match.
+            self.command(proto::CMD_AUTHENTICATE)?;
+            match self.scan() {
+                Ok(t) => touch = t,
+                // The finger left; the last answer stands.
+                Err(Error::Retry(_)) => break,
+                Err(e) => return Err(e),
+            }
+        }
+        let Touch { result, answer } = touch;
 
         let matching = answer.armed == proto::ARMED_IDENTIFY;
         if result != 0 {
