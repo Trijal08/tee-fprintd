@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
-//! Qualcomm ultrasonic under-display sensor, driven through the Android
-//! fingerprint HAL (`qfp-daemon`) running in a bionic chroot.
+//! Qualcomm ultrasonic under-display sensor (Pixel 9 / 9 Pro / 9 Pro XL), driven
+//! through qbt-udfps-bridge, which runs the native qbt-udfps stack against the
+//! fingerprint TA in Trusty (github.com/Trijal08/komodo-tee).
 //!
 //! As with the other backends the sensor's SPI bus belongs to the secure
-//! world, so nothing here images anything: the HAL captures, enrols and
-//! matches inside Trusty. All this does is speak the chroot bridge's line
-//! protocol on its Unix socket (see `omamobile-fp-bridge.c`):
+//! world, so nothing here images anything: the TA captures, enrols and
+//! matches. All this does is speak the bridge's line protocol on its Unix
+//! socket:
 //!
 //!   -> ENROLL | AUTH | LIST | DELETE <id> | CANCEL
 //!   <- READY <x> <y> <r>   on connect
@@ -23,7 +24,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const SOCKET: &str = "/run/komodo-fp/sock/bridge.sock";
+/// qbt-udfps-bridge's socket; the second path is where the chroot-era bridge (and
+/// the first native packages) served the same protocol.
+const SOCKETS: [&str; 2] = ["/run/qbt-udfps/bridge.sock", "/run/komodo-fp/sock/bridge.sock"];
 pub const NAME: &str = "Qualcomm ultrasonic under-display sensor (Trusty)";
 
 /// Short enough that a cancel from the daemon is noticed promptly.
@@ -44,10 +47,9 @@ pub struct Komodo {
 }
 
 impl Komodo {
-    /// None when the chroot bridge is not up.
+    /// None when no bridge is up.
     pub fn probe() -> Option<PathBuf> {
-        let path = PathBuf::from(SOCKET);
-        path.exists().then_some(path)
+        SOCKETS.iter().map(PathBuf::from).find(|p| p.exists())
     }
 
     pub fn open(sock: &Path, cancel: Arc<Cancel>) -> Result<Komodo> {
