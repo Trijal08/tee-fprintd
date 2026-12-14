@@ -156,11 +156,18 @@ fn worker(mut open: Opener, cmds: Receiver<Cmd>, events: Sender<Event>) {
                 match outcome {
                     Ok(id) => {
                         send(Event::Enrolled(id));
-                        send(Event::Enroll("enroll-completed".into(), true));
-                        match replace {
+                        // Drop the template this one replaces before saying
+                        // the enrolment is complete: clients release the
+                        // device on "enroll-completed", and a release
+                        // cancels whatever is still running, which left the
+                        // old template behind in the application, matching
+                        // but owned by no finger.
+                        let replaced = match replace {
                             Some(old) if old != id => d.delete(old),
                             _ => Ok(()),
-                        }
+                        };
+                        send(Event::Enroll("enroll-completed".into(), true));
+                        replaced
                     }
                     Err(device::Error::Cancelled) => Ok(()),
                     Err(e) => {
